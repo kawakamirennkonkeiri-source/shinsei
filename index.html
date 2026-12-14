@@ -1,4 +1,5 @@
 <!-- 株式会社カワカミ蓮根 申請承認アプリ  index.html  ver1.0  2026-08-20 -->
+<!-- 2026-12-14 社員IDログインに変更（全体点検の対応）。合言葉はこのページに書かない -->
 <!-- Apps Script では このファイルを「index」という名前のHTMLファイルとして貼ってください -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
@@ -111,7 +112,11 @@ function T(o){ if(!o) return ''; return (typeof o==='string') ? o : (o[lang]||o.
 var UI = {
   who:{ja:'あなたは誰ですか？',vi:'Bạn là ai?',id:'Siapa Anda?'},
   search:{ja:'名前をさがす',vi:'Tìm tên',id:'Cari nama'},
-  pin:{ja:'あなたの社員番号を入れてください',vi:'Nhập số nhân viên của bạn',id:'Masukkan nomor karyawan Anda'},
+  idAsk:{ja:'社員ID（社員番号）を入れてください',vi:'Nhập mã nhân viên (số nhân viên) của bạn',id:'Masukkan ID karyawan (nomor karyawan) Anda'},
+  idHint:{ja:'わからないときは 経営管理部 に聞いてください。同じスマホなら、次からは入れなくて大丈夫です。',
+          vi:'Nếu không biết, hãy hỏi Bộ phận quản lý. Lần sau trên cùng điện thoại không cần nhập lại.',
+          id:'Jika tidak tahu, tanyakan ke Bagian manajemen. Di HP yang sama, berikutnya tidak perlu diisi lagi.'},
+  pin:{ja:'暗証番号（4けた）を入れてください',vi:'Nhập mã PIN (4 số)',id:'Masukkan PIN (4 angka)'},
   newReq:{ja:'申請する',vi:'Gửi đơn',id:'Ajukan'},
   newReqS:{ja:'用紙はいりません',vi:'Không cần giấy',id:'Tanpa kertas'},
   mine:{ja:'自分の申請',vi:'Đơn của tôi',id:'Pengajuan saya'},
@@ -358,13 +363,14 @@ var FORMS = [
  * ============================================================= */
 /* データのやり取り先、画面はGoogleの外（GitHub Pages）に置き、ここへ投げる。
    Cookieを送らない通信なので、Googleに複数アカウントでログインしていても影響を受けない。
-   デプロイをやり直してURLが変わったら API を差し替える。TOKEN は Code.gs の API_TOKEN と必ず同じにする。 */
+   デプロイをやり直してURLが変わったら API を差し替える。
+   2026-12-14〜 社員IDでログインし、サーバーがくれた鍵（AUTH）を毎回付けて呼ぶ。決まった合言葉は使わない。 */
 var API   = 'https://script.google.com/macros/s/AKfycbzHhCxNy0gyfXFrUusENS4Un3qjdv4cWqlMbIOKP8mMMkJZmCpCObyCDDNiJkjeRbU7/exec';
-var TOKEN = 'kr-20260826-03f9d6e24fbd';
 /* URLの末尾に ?demo=1 を付けたときだけ、架空データのお試し表示になる */
 var DEMO  = (!API) || /[?&]demo=1(?:&|$)/.test(location.search);
-var BOOT = null;          // {employees, approvers, config, today}
-var ME = null;            // {name, dept, isApprover, title, tier}
+var AUTH = localStorage.getItem(DEMO ? 'kr_auth_demo' : 'kr_auth') || '';   // ログインの鍵
+var BOOT = {config:{}};   // {me, config, today}（名簿の全員分はもう受け取らない）
+var ME = null;            // {name, dept, site, kind, isApprover, title, tier}
 var VIEW = [];            // 画面スタック
 var CUR = null;           // 表示中フォーム
 
@@ -393,8 +399,11 @@ function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){
 function toast(m){ var t=$('toast'); t.textContent=m; t.className='on';
   setTimeout(function(){ t.className=''; },2600); }
 
-function call(fn, args, cb){
-  if(DEMO) return setTimeout(function(){ cb(demo(fn,args)); },140);
+/* fail は省略できる。サーバーが「ログインし直して」と言ったら（auth）、ログイン画面へ戻す */
+function call(fn, args, cb, fail){
+  if(DEMO) return setTimeout(function(){
+    var d; try{ d=demo(fn,args); }catch(e){ if(fail) fail(e.message); else toast(e.message); return; }
+    cb(d); },140);
   var key = fn + JSON.stringify(args||[]);
   var useCache = CACHE_TTL.hasOwnProperty(fn);   // 「見るだけ」の画面だけ対象
   // 新しいキャッシュがあれば、通信せずその場で表示（＝押した瞬間に出る）
@@ -405,11 +414,12 @@ function call(fn, args, cb){
   fetch(API, {
     method:'POST',
     headers:{'Content-Type':'text/plain;charset=utf-8'},
-    body: JSON.stringify({token:TOKEN, fn:fn, args:args||[]})
+    body: JSON.stringify({fn:fn, args:args||[], auth:AUTH})
   })
   .then(function(r){ return r.json(); })
   .then(function(j){
-    if(!j || !j.ok){ toast((j&&j.msg)||'通信エラー'); return; }
+    if(j && j.auth){ toast(j.msg||'もう一度ログインしてください'); logout(); return; }
+    if(!j || !j.ok){ var m=(j&&j.msg)||'通信エラー'; if(fail) fail(m); else toast(m); return; }
     if(useCache){ CACHE[key] = {data:j.data, time:Date.now()}; }  // 次回のために保存
     cb(j.data);
   })
@@ -447,19 +457,26 @@ function seedDemo(){
 /* ---------- 起動 ---------- */
 window.onload = function(){
   if(DEMO){ $('demoBar').style.display='block'; seedDemo(); }
+  localStorage.removeItem('kr_me');   // 前の形（名前を押すだけ）の保存は使わない
+  if(!AUTH){ reset('login'); return; }
   $('app').innerHTML = '<p style="text-align:center;padding:40px 0;color:#6a736c">'+T(UI.loading)+'</p>';
-  call('api_bootstrap',[],function(b){
-    BOOT = b;
-    var saved = localStorage.getItem('kr_me');
-    if(saved){ try{ ME = JSON.parse(saved); }catch(e){} }
-    ME ? go('home') : go('login');
-  });
+  startWith();
 };
+
+/* 鍵を持っていれば、本人の情報と設定をもらってホームへ */
+function startWith(){
+  call('api_bootstrap',[],function(b){
+    BOOT = b || {config:{}};
+    ME = BOOT.me;
+    ME ? reset('home') : logout();
+  }, function(m){ toast(m); logout(); });
+}
 
 function go(v,arg){ VIEW.push([v,arg]); render(); }
 function back(){ if(VIEW.length>1){ VIEW.pop(); render(); } }
 function reset(v){ VIEW=[[v,null]]; render(); }
-function logout(){ ME=null; clearCache(); localStorage.removeItem('kr_me'); reset('login'); }
+function logout(){ ME=null; AUTH=''; BOOT={config:{}}; clearCache();
+  localStorage.removeItem('kr_me'); localStorage.removeItem(DEMO?'kr_auth_demo':'kr_auth'); reset('login'); }
 
 function render(){
   var cur = VIEW[VIEW.length-1];
@@ -489,31 +506,43 @@ function langBar(){
 function vLogin(){
   put(langBar());
   waitBanner();          // 誰の所で止まっているかを、ログインする前から全員に見せる
-  put('<h2>'+T(UI.who)+'</h2>');
-  var inp = el('<input class="search" placeholder="'+T(UI.search)+'">');
-  put(inp);
-  var box = el('<div class="names"></div>');
-  put(box);
-  var aprNames = (BOOT.approvers||[]).map(function(a){ return a.name.replace(/\s/g,''); });
-  function draw(){
-    var q = inp.value.replace(/\s/g,'');
-    box.innerHTML='';
-    BOOT.employees.filter(function(e){
-      return !q || (e.name+e.roman+e.dept).replace(/\s/g,'').toLowerCase().indexOf(q.toLowerCase())>=0;
-    }).slice(0,120).forEach(function(e){
-      var isAp = aprNames.indexOf(e.name.replace(/\s/g,''))>=0;
-      var b = el('<button'+(isAp?' class="ap"':'')+'>'+esc(e.name)+
-        '<span style="display:block;font-size:11px;font-weight:400;color:#6a736c">'+esc(e.dept)+'</span></button>');
-      b.onclick=function(){
-        if(isAp) go('pin',e.name);
-        else { ME={name:e.name,dept:e.dept,isApprover:false,title:'',tier:''};
-               localStorage.setItem('kr_me',JSON.stringify(ME)); reset('home'); }
-      };
-      box.appendChild(b);
-    });
-    if(!box.children.length) box.innerHTML='<p style="color:#6a736c">'+T(UI.none)+'</p>';
-  }
-  inp.oninput=draw; draw();
+  put('<h2>'+T(UI.idAsk)+'</h2>');
+  numPad(false, function(id, clear){
+    call('api_login',[id,''],function(r){
+      if(r && r.needPin) go('pin',id);
+      else loggedIn(r);
+    }, function(m){ toast(m); clear(); });
+  });
+  put('<p class="hint">'+T(UI.idHint)+'</p>');
+}
+
+/* 数字を入れるボタン（社員ID・暗証番号で共用）。secret=true なら●で見せる */
+function numPad(secret, onOk){
+  var dots = el('<div class="dots"></div>'); put(dots);
+  var buf='', busy=false;
+  function show(){ dots.textContent = secret ? buf.replace(/./g,'●') : buf; }
+  function clear(){ buf=''; busy=false; show(); }
+  var pad = el('<div class="pin"></div>');
+  ['1','2','3','4','5','6','7','8','9','←','0','OK'].forEach(function(c){
+    var b = el('<button>'+c+'</button>');
+    b.onclick=function(){
+      if(busy) return;
+      if(c==='←'){ buf=buf.slice(0,-1); show(); return; }
+      if(c==='OK'){ if(!buf) return; busy=true; dots.textContent='…'; onOk(buf, clear); return; }
+      if(buf.length<8){ buf+=c; show(); }
+    };
+    pad.appendChild(b);
+  });
+  put(pad);
+}
+
+/* ログインできた：鍵をこのスマホに保存して、起動データをもらってホームへ */
+function loggedIn(r){
+  AUTH = r.token || '';
+  localStorage.setItem(DEMO?'kr_auth_demo':'kr_auth', AUTH);
+  clearCache();
+  $('app').innerHTML = '<p style="text-align:center;padding:40px 0;color:#6a736c">'+T(UI.loading)+'</p>';
+  startWith();
 }
 
 /* スタート画面の滞留アラート。中身は出さず「誰に何件か」だけ。 */
@@ -545,32 +574,15 @@ function waitBanner(){
 }
 
 /* ---------- 2. PIN ---------- */
-function vPin(name){
-  put('<h2>'+esc(name)+'</h2>');
-  put('<p>'+T(UI.pin)+'</p>');
-  var dots = el('<div class="dots"></div>'); put(dots);
-  var buf='';
-  function show(){ dots.textContent = buf; }   // 社員番号は桁数がちがうのでそのまま出す
-  var pad = el('<div class="pin"></div>');
-  ['1','2','3','4','5','6','7','8','9','←','0','OK'].forEach(function(c){
-    var b = el('<button>'+c+'</button>');
-    b.onclick=function(){
-      if(c==='←'){ buf=buf.slice(0,-1); show(); return; }
-      if(c==='OK'){
-        call('api_loginApprover',[name,buf],function(r){
-          if(r.ok){ ME={name:r.name,dept:'',isApprover:true,title:r.title,tier:r.tier};
-            localStorage.setItem('kr_me',JSON.stringify(ME)); reset('home'); }
-          else { toast(r.msg); buf=''; show(); }
-        });
-        return;
-      }
-      if(buf.length<8){ buf+=c; show(); }
-    };
-    pad.appendChild(b);
+function vPin(id){
+  put('<h2>'+T(UI.pin)+'</h2>');
+  numPad(true, function(pin, clear){
+    call('api_login',[id,pin],function(r){
+      if(r && r.token) loggedIn(r); else { toast('もう一度ためしてください'); clear(); }
+    }, function(m){ toast(m); clear(); });
   });
-  put(pad);
-  put('<p class="hint">承認者7名だけ、他の人が勝手に承認できないように番号を入れます。<br>'+
-      '初期値は社員番号です。変えたいときは スプレッドシートの「承認者」シートのPIN列を直してください。</p>');
+  put('<p class="hint">承認者だけ、他の人が勝手に承認できないように暗証番号を入れます。<br>'+
+      '暗証番号を忘れたときは 経営管理部（曽我）に連絡してください。</p>');
 }
 
 /* ---------- 3. ホーム ---------- */
@@ -591,8 +603,8 @@ function noZangyo(name){
   var k=String(name||'').replace(/\s/g,'');
   var KEEP=['ホアン　テイ　フエン','チャン ヴァン チュオン','ダン ヴァン クアン','ファン マイン クオン'];
   if(KEEP.map(function(x){return x.replace(/\s/g,'');}).indexOf(k)>=0) return false;
-  var emp=(BOOT.employees||[]).filter(function(e){return String(e.name).replace(/\s/g,'')===k;})[0];
-  var kind=emp?String(emp.kind||''):'';
+  // 2026-12-14〜 名簿の全員分は受け取らないので、ログインした本人の区分（ME.kind）を使う
+  var kind=(ME && String(ME.name||'').replace(/\s/g,'')===k) ? String(ME.kind||'') : '';
   if(!kind) return false;                // 区分不明（お試し等）は従来どおり表示
   return !/社員|役員/.test(kind);          // 社員・役員だけ表示。パート/アルバイト/特定技能/自社は非表示
 }
@@ -1025,18 +1037,22 @@ function ddays(iso){ var a=new Date(iso),b=new Date(),n=0; a.setHours(0,0,0,0); 
   while(a<b){ a.setDate(a.getDate()+1); var w=a.getDay(); if(w!==0&&w!==6) n++; } return n; }
 
 function demo(fn,args){
-  if(fn==='api_bootstrap') return {employees:DEMO_EMP,approvers:DEMO_APR,
-    config:{'ビザ申請フォームURL':'https://docs.google.com/forms/d/e/1FAIpQLSdwBANu62SvVK9u0TTrSHpZw3whRkSeF39Sof0cIQf6kI8ElQ/viewform',
-            '申請ボタンを出さない人':'見本　社長,見本　専務'},today:''};
-  if(fn==='api_loginApprover'){
-    // お試し用の架空PIN。本物の社員番号は「承認者」シートにあり、照合はサーバー側でやる
-    var pins={'見本　社長':'1','見本　専務':'2','見本　センター執行役':'3','見本　営業執行役':'4',
-              '見本　広島所長':'5','見本　生産執行役':'6','見本　経理執行役':'7'};
-    var a=DEMO_APR.filter(function(x){return dnorm(x.name)===dnorm(args[0]);})[0];
-    if(!a) return {ok:false,msg:'承認者ではありません'};
-    if(String(args[1])!==pins[a.name]) return {ok:false,msg:'PINが違います（デモは'+pins[a.name]+'）'};
-    return {ok:true,name:a.name,title:a.title,depts:a.depts,tier:a.tier};
+  /* お試し表示：社員IDは 1〜11（DEMO_EMP の並び順）。承認者（1〜7）の暗証番号はみんな 1234。
+     鍵はお試し用の「demo:社員ID」。本番の鍵はサーバーが署名して作る */
+  function dme(){ var i=Number(String(AUTH).replace('demo:',''))-1, e=DEMO_EMP[i];
+    if(!e) throw new Error('もう一度ログインしてください');
+    var a=DEMO_APR.filter(function(x){return dnorm(x.name)===dnorm(e.name);})[0];
+    return {name:e.name,dept:e.dept,site:e.site,kind:'社員',isApprover:!!a,title:a?a.title:'',tier:a?a.tier:''}; }
+  if(fn==='api_login'){
+    var e0=DEMO_EMP[Number(args[0])-1];
+    if(!e0) throw new Error('この社員IDは見つかりません（お試しは 1〜11）');
+    var isA=DEMO_APR.some(function(x){return dnorm(x.name)===dnorm(e0.name);});
+    if(isA && !args[1]) return {needPin:true};
+    if(isA && String(args[1])!=='1234') throw new Error('暗証番号がちがいます（お試しは 1234）');
+    return {token:'demo:'+Number(args[0])};
   }
+  if(fn==='api_bootstrap') return {me:dme(),
+    config:{'申請ボタンを出さない人':'見本　社長,見本　専務'},today:''};
   if(fn==='api_submit'){
     var p=args[0], all=dstore();
     var e=DEMO_EMP.filter(function(x){return dnorm(x.name)===dnorm(p.empName);})[0]||{dept:'',site:'',no:'',boss:'見本　専務'};
